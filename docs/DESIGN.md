@@ -21,6 +21,7 @@
 | 底稿修订失效链 | 维护底稿修订替代图、拦截环依赖与生效窗重叠并输出版本配置失效指纹 | `POST /api/revisions/register` | `src/audit_rag_vault/revision_expiry_chain/lineage_graph.py` `src/audit_rag_vault/revision_expiry_chain/contracts.py` `src/audit_rag_vault/revision_expiry_chain/service.py` | `tests/test_revision_expiry_chain.py` |
 | 逐句引用核验与拒识 | 校验逐句原文偏移与数值一致性并执行温度缩放概率校准与 OOD 能量拒识 | `POST /api/verify` | `src/audit_rag_vault/citation_span_verifier/grounding_calibrator.py` `src/audit_rag_vault/citation_span_verifier/contracts.py` `src/audit_rag_vault/citation_span_verifier/service.py` | `tests/test_citation_span_verifier.py` |
 | 合规台账与原子导出 | 校验零泄密不变量、落盘 SQLite WAL 合规核查台账并原子导出 JSON 快照 | `POST /api/journal/export` | `src/audit_rag_vault/audit_rag_journal/compliance_ledger.py` `src/audit_rag_vault/audit_rag_journal/contracts.py` `src/audit_rag_vault/audit_rag_journal/service.py` | `tests/test_audit_rag_journal.py` |
+| 历史报告溯源与问询幂等切面 | 裁定事后撤销的历史报告口径：归档报告不整体标废，仅对精确直引被撤稿的结论追加实时废止背书；同问询号重试幂等返原报告且不双记账；过期稿检索前剔除不占名额 | `POST /api/query`（`inquiry_id`）、`POST /api/revisions/revoke`、`GET /api/provenance/reports`、`GET /api/provenance/revocations` | `src/audit_rag_vault/report_provenance/contracts.py` `src/audit_rag_vault/report_provenance/provenance_store.py` `src/audit_rag_vault/report_provenance/service.py` | `tests/test_historical_report_provenance.py` |
 
 ## 3. 边界条件与可靠性设计
 
@@ -36,12 +37,17 @@
 | 束搜索预算与合法序列约束 | 多轮改写束搜索偏好极短空串、陷入复读循环，或 BIO 槽位出现 `O -> I-SUBJ` 非法转移；直觉处理易导致：改写退化为单字残缺词、重复词死循环或产出断裂槽位标签 | 应用 Wu 长度归一化与 n-gram 重复阻断，Viterbi 对非法 BIO 转移施加 `-1e9` 硬掩码 | `src/audit_rag_vault/followup_intent_tracker/rewrite_beam.py:221` | `tests/test_followup_intent_tracker.py::TestFollowupIntentTracker::test_length_normalized_beam_blocks_short_collapse_and_loops` |
 | 多路异构分数融合与位置纠偏 | BM25 与向量余弦异构分数直接相加被单路垄断，或历史高曝光旧底稿压制低曝光定稿；直觉处理易导致：词法分放大 250 倍后完全主导排序，新定稿被埋没 | 使用基于秩序的 RRF 融合（正尺度缩放严格不变）并结合符号门控 IPS 逆倾向纠偏 | `src/audit_rag_vault/dual_evidence_retriever/rrf_ranker.py:140` | `tests/test_dual_evidence_retriever.py::TestDualEvidenceRetriever::test_rrf_ranking_strictly_invariant_to_250x_channel_scale_shift` |
 | 版本与参数变更缓存自动失效 | 底稿替代/作废、授权撤销或检索超参变更后仍静默复用旧查询缓存；直觉处理易导致：审计师继续读到已废止底稿或已失效策略产生的陈旧命中 | 以 `code_version + policy_digest + lineage_digest + acl_digest + config_digest` 构造复合指纹键自动失效 | `src/audit_rag_vault/revision_expiry_chain/lineage_graph.py:121` | `tests/test_revision_expiry_chain.py::TestRevisionExpiryChain::test_fingerprint_invalidates_on_revision_supersede_revoke_or_policy_change` |
+| 事后更正废止的历史报告溯源 | 撤销底稿后立即把所有历史核验报告整体标废会冲击已归档复盘；只建待复核关联又会把过期结论误读为仍有效 | 采用“不可变归档 + 精确直引结论追加废止背书”：撤销观察者实时计算 `report_citation_edges` 精确交集，标明 `affected_historical_conclusions`，不沿替代链扩散，不修改原报告 | `src/audit_rag_vault/report_provenance/service.py` | `tests/test_historical_report_provenance.py::TestHistoricalReportProvenance::test_revocation_receipt_marks_only_reports_directly_citing_revoked_revision` |
+| 超时重试与过期稿名额 | 网络超时后同问询号重试可能重复执行、重复落账并累加计数；过期底稿若进入融合截断可能挤占有效证据名额 | `inquiry_id + 请求指纹` 持久化首份回执，重试原样返回且短路整条链路；过期版本在评分/`top_k` 前剔除并回传 `expired_revision_ids` | `src/audit_rag_vault/cli.py` `src/audit_rag_vault/report_provenance/service.py` `src/audit_rag_vault/dual_evidence_retriever/service.py` | `tests/test_historical_report_provenance.py::TestHistoricalReportProvenance::test_same_inquiry_id_timeout_retry_returns_original_without_double_booking`; `tests/test_historical_report_provenance.py::TestExpiredWorkpaperQuotaRejection::test_expired_revision_is_rejected_before_scoring_and_top_k_quota` |
 
 ## 4. 核心不变式与一致性约束
 
 - **零泄密不变量**：任意一次核查问答返回命中集合与逐句引用集合与未授权密级集合、已替代/作废版本集合的交集必须严格为空；违反时 `audit_rag_journal` 拒绝落盘并抛出 `COMPLIANCE_LEAKAGE_VIOLATION`。
 - **原文逐字一致不变量**：所有通过核验的 `CitationSpan` 必须满足 `raw_revision_content[char_start:char_end] == quoted_raw`，且句中出现的金额与百分比均需在引用原文中得到数值匹配。
 - **跨模块失效传播不变量**：`revision_expiry_chain` 或 `clearance_acl_gate` 在 SQLite WAL 中发生任意版本替代/撤销或授权变更后，其摘要指纹立即变化，触发 `dual_evidence_retriever` 缓存自动失效并重算最新授权活跃版本。
+- **历史溯源直引边界不变量**：撤销事件的受波及集合必须精确等于直接引用被撤 `revision_id` 的报告结论集合；不得沿 `supersedes_id` 链扩大到采信替代稿的报告。原报告不可变，废止影响仅以追加背书表达。
+- **问询幂等记账不变量**：相同问询号与相同请求指纹的重试返回同一 `entry_id` 和原始报告，不新增台账、不累计查询计数；不同指纹返回 `IDEMPOTENCY_KEY_CONFLICT`。
+- **过期稿零名额不变量**：超出半开生效窗的版本在评分与 `top_k` 截断前拒绝，最终命中不得包含过期 revision。
 
 ## 5. 运行边界与非目标范围
 

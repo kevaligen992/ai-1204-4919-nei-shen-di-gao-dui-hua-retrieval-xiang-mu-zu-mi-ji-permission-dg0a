@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import dataclasses
 from pathlib import Path
+from typing import Any, Callable
 
 from audit_rag_vault.citation_span_verifier.contracts import VerificationReport
 from audit_rag_vault.core import VaultWalDB, compute_stable_digest
@@ -16,12 +18,23 @@ from .contracts import (
     JournalSummaryMetrics,
 )
 
+AnnotationProvider = Callable[[ComplianceJournalEntry], dict[str, Any]]
+ExportExtraProvider = Callable[[dict[str, Any]], None]
+
 
 class AuditRagJournalService:
     """Records cross-module ACL/revision pruning and grounded citation reports into SQLite WAL."""
 
-    def __init__(self, db: VaultWalDB) -> None:
+    def __init__(
+        self,
+        db: VaultWalDB,
+        *,
+        annotation_provider: AnnotationProvider | None = None,
+        export_extra_provider: ExportExtraProvider | None = None,
+    ) -> None:
         self._store = ComplianceLedgerStore(db)
+        self.annotation_provider = annotation_provider
+        self.export_extra_provider = export_extra_provider
 
     def record_interaction(
         self,
@@ -83,10 +96,35 @@ class AuditRagJournalService:
         auditor_id: str | None = None,
         limit: int = 100,
     ) -> list[ComplianceJournalEntry]:
-        return self._store.list_entries(session_id=session_id, auditor_id=auditor_id, limit=limit)
+        entries = self._store.list_entries(
+            session_id=session_id,
+            auditor_id=auditor_id,
+            limit=limit,
+        )
+        if self.annotation_provider is None:
+            return entries
+        return [
+            dataclasses.replace(entry, provenance=self.annotation_provider(entry))
+            for entry in entries
+        ]
 
     def summarize(self) -> JournalSummaryMetrics:
         return self._store.summarize()
 
     def export_json(self, export_path: str | Path) -> JournalExportResult:
-        return self._store.export_atomic_json(export_path)
+        entries = self._store.list_entries(limit=10000)
+        summary = self._store.summarize()
+        entry_payloads: list[dict[str, Any]] = []
+        for entry in entries:
+            entry_dict = entry.to_dict()
+            if self.annotation_provider is not None:
+                entry_dict["provenance"] = self.annotation_provider(entry)
+            entry_payloads.append(entry_dict)
+
+        payload: dict[str, Any] = {
+            "summary": summary.to_dict(),
+            "entries": entry_payloads,
+        }
+        if self.export_extra_provider is not None:
+            self.export_extra_provider(payload)
+        return self._store.export_atomic_json(export_path, payload)

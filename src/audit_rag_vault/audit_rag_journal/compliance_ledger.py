@@ -202,19 +202,28 @@ class ComplianceLedgerStore:
             cache_hits=cache_hits,
         )
 
-    def export_atomic_json(self, export_path: str | Path) -> JournalExportResult:
+    def export_atomic_json(
+        self,
+        export_path: str | Path,
+        payload: dict[str, Any] | None = None,
+    ) -> JournalExportResult:
         entries = self.list_entries(limit=10000)
         summary = self.summarize()
-        payload = {
-            "summary": summary.to_dict(),
-            "entries": [entry.to_dict() for entry in entries],
-        }
+        if payload is None:
+            payload = {
+                "summary": summary.to_dict(),
+                "entries": [entry.to_dict() for entry in entries],
+            }
+        elif "summary" not in payload:
+            payload["summary"] = summary.to_dict()
+        if "entries" not in payload:
+            payload["entries"] = [entry.to_dict() for entry in entries]
         snapshot_digest = compute_stable_digest(payload)
         payload["snapshot_digest"] = snapshot_digest
         dest = atomic_write_json(export_path, payload)
         return JournalExportResult(
             export_path=str(dest),
-            entry_count=len(entries),
+            entry_count=len(payload.get("entries", [])),
             snapshot_digest=snapshot_digest,
             summary=summary,
         )

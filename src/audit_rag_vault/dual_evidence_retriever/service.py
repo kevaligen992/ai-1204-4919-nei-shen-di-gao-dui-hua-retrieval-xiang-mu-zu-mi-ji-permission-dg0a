@@ -86,9 +86,19 @@ class DualEvidenceRetrieverService:
         )
         allowed_rev_set = set(acl_summary.allowed_revision_ids)
         denied_rev_ids = tuple(sorted({d.revision_id for d in acl_summary.denied_decisions}))
-        pruned_rev_ids = tuple(
+        inactive_rev_ids = tuple(
             sorted(rid for rid in unique_candidates if rid not in active_rev_set)
         )
+        # Expired ACTIVE versions (half-open effective window already past/future at query_ts)
+        # are rejected at the retrieval boundary and never enter scoring or the top-k quota.
+        expired_rev_ids = tuple(
+            sorted(
+                rid
+                for rid in inactive_rev_ids
+                if rev_filter.excluded_reasons.get(rid) == "REVISION_OUT_OF_EFFECTIVE_WINDOW"
+            )
+        )
+        pruned_rev_ids = inactive_rev_ids
 
         cache_key = compute_stable_digest(
             {
@@ -121,6 +131,8 @@ class DualEvidenceRetrieverService:
                     pruned_inactive_revision_count=cached.pruned_inactive_revision_count,
                     blocked_revision_ids=cached.blocked_revision_ids,
                     pruned_revision_ids=cached.pruned_revision_ids,
+                    expired_revision_ids=cached.expired_revision_ids,
+                    expired_rejected_count=cached.expired_rejected_count,
                     hits=cached.hits,
                 )
 
@@ -168,6 +180,8 @@ class DualEvidenceRetrieverService:
             pruned_inactive_revision_count=len(pruned_rev_ids),
             blocked_revision_ids=denied_rev_ids,
             pruned_revision_ids=pruned_rev_ids,
+            expired_revision_ids=expired_rev_ids,
+            expired_rejected_count=len(expired_rev_ids),
             hits=tuple(fused_hits),
         )
         if not bypass_cache:

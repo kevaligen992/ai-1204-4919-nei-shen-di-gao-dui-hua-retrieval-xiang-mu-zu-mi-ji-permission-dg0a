@@ -25,6 +25,8 @@
   │
   ▼
 [M7 audit_rag_journal]        零泄密不变量断言 + SQLite WAL 合规台账落盘 + 原子 JSON 导出
+  │
+  └─ report_provenance          问询号幂等回执 + 撤销稿精确直引报告的历史结论背书（归档不毁证、不沿替代链扩散）
 ```
 
 ## 快速运行（Python 3.11 零第三方依赖）
@@ -44,18 +46,23 @@ PYTHONPATH=src python3 -m audit_rag_vault.cli demo
 # 退化与对抗边界测试（修订环、生效窗重叠、越权探测、授权右端点、作废底稿、OOD、250x 缩放、混合 Unicode）
 PYTHONPATH=src python3 -m audit_rag_vault.cli degraded
 
-# 执行单条带权限与时间戳校验的底稿核查提问
+# 执行单条带权限与时间戳校验的底稿核查提问；--inquiry-id 用于超时重试幂等
 PYTHONPATH=src python3 -m audit_rag_vault.cli query \
   --auditor auditor_lin \
   --engagement ENG-2026-FIN-01 \
   --ts 2026-08-15T10:30:00Z \
+  --inquiry-id INQ-DEMO-001 \
   --question "请核查科目 1122.01-RMB 华东区应收账款的最新函证余额和坏账计提比例"
 
-# 撤销指定底稿修订版本并查看指纹变更
+# 撤销指定底稿修订版本；返回值含 affected_historical_conclusions 与精确直引波及报告
 PYTHONPATH=src python3 -m audit_rag_vault.cli revise --action revoke --revision-id REV-INV-402-V1
 
-# 导出合规核查台账（原子写入 JSON）
+# 导出合规核查台账（原子写入 JSON，内含每条报告溯源背书与废止注册表）
 PYTHONPATH=src python3 -m audit_rag_vault.cli journal --run-demo-first --export ./data/compliance_journal.json
+
+# 查询某问询号的幂等回执，或某被撤底稿的受波及历史结论
+PYTHONPATH=src python3 -m audit_rag_vault.cli provenance --inquiry-id INQ-DEMO-001
+PYTHONPATH=src python3 -m audit_rag_vault.cli provenance --revision-id REV-INV-402-V1
 ```
 
 ### 3. 启动 HTTP API 服务（本地或 Docker Compose）
@@ -78,17 +85,21 @@ curl -s http://127.0.0.1:18219/routes
 | `GET` | `/routes` | 枚举已注册 API 路由清单 |
 | `GET` | `/api/revisions` | 查询底稿修订记录与当前版本链摘要 |
 | `GET` | `/api/grants` | 查询项目组密级授权记录与 ACL 摘要 |
-| `GET` | `/api/journal` | 查询合规台账记录与聚合统计指标 |
+| `GET` | `/api/journal` | 查询合规台账记录、聚合统计指标及每条报告的历史溯源背书 |
+| `GET` | `/api/provenance/reports` | 按 `report_id`/`entry_id`/`inquiry_id` 查询历史报告溯源状态与受波及结论 |
+| `GET` | `/api/provenance/revocations` | 按 `revision_id` 查询撤销影响裁定；不带参数时列出全部撤销事件 |
+| `GET` | `/api/inquiries/{inquiry_id}` | 查询问询号对应的首次幂等回执（含实时溯源状态） |
+| `GET` | `/api/reports/{report_id}` | 按报告/台账 ID 查询历史报告溯源背书与受波及结论 |
 | `POST` | `/api/index/chunk` | M1 原始底稿切片与字符级偏移索引 |
 | `POST` | `/api/dialogue/rewrite` | M2 多轮追问指代消解与束搜索改写 |
 | `POST` | `/api/acl/grant` | M3 登记项目组密级与半开授权窗 |
 | `POST` | `/api/acl/check` | M3 前置密级权限裁剪校验 |
-| `POST` | `/api/retrieve` | M4 前置过滤后 BM25 + 向量 RRF 检索 |
+| `POST` | `/api/retrieve` | M4 前置过滤后 BM25 + 向量 RRF 检索（含过期稿拒绝清单） |
 | `POST` | `/api/revisions/register` | M5 登记/替代底稿修订（拦截环依赖与窗口重叠） |
-| `POST` | `/api/revisions/revoke` | M5 作废底稿修订并触发缓存指纹失效 |
+| `POST` | `/api/revisions/revoke` | M5 作废底稿、触发缓存失效，并实时链接精确直引该稿的历史报告结论 |
 | `POST` | `/api/verify` | M6 逐句引用偏移核验与校准后拒识 |
-| `POST` | `/api/query` | 全链路七模块核查问答并落盘合规台账 |
-| `POST` | `/api/journal/export` | M7 原子导出 JSON 格式合规台账 |
+| `POST` | `/api/query` | 全链路七模块核查问答并落盘合规台账；支持 `inquiry_id` 超时重试幂等返原报告 |
+| `POST` | `/api/journal/export` | M7 原子导出 JSON 格式合规台账及溯源影响注册表 |
 
 ## 工程文档
 

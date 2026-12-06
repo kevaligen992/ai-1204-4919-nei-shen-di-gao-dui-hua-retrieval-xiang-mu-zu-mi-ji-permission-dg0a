@@ -112,6 +112,8 @@ class RetrievalResponse:
     blocked_revision_ids: tuple[str, ...]
     pruned_revision_ids: tuple[str, ...]
     hits: tuple[RetrievalHit, ...]
+    expired_revision_ids: tuple[str, ...] = ()
+    expired_rejected_count: int = 0
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -128,5 +130,7 @@ class RetrievalResponse:
             "pruned_inactive_revision_count": self.pruned_inactive_revision_count,
             "blocked_revision_ids": list(self.blocked_revision_ids),
             "pruned_revision_ids": list(self.pruned_revision_ids),
+            "expired_revision_ids": list(self.expired_revision_ids),
+            "expired_rejected_count": self.expired_rejected_count,
             "hits": [h.to_dict() for h in self.hits],
         }

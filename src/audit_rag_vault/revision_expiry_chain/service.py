@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import Any, Sequence
+from typing import Any, Callable, Sequence
 
 from audit_rag_vault import __version__ as PACKAGE_VERSION
 from audit_rag_vault.core import VaultWalDB
@@ -27,6 +27,16 @@ class RevisionExpiryChainService:
 
     def __init__(self, db: VaultWalDB) -> None:
         self._store = RevisionLineageStore(db)
+        self._revocation_listeners: list[Callable[[str], None]] = []
+
+    def add_revocation_listener(self, listener: Callable[[str], None]) -> None:
+        """Register an observer invoked immediately after a revision status becomes REVOKED.
+
+        The listener hook is a dependency-inversion seam: M5 remains independent of
+        M7/report provenance, while the application orchestrator can synchronously
+        propagate the revocation to direct-citation report endorsements.
+        """
+        self._revocation_listeners.append(listener)
 
     def register_revision(
         self,
@@ -58,7 +68,11 @@ class RevisionExpiryChainService:
         return registered
 
     def revoke_revision(self, revision_id: str) -> bool:
-        return self._store.revoke_revision(revision_id)
+        updated = self._store.revoke_revision(revision_id)
+        if updated:
+            for listener in tuple(self._revocation_listeners):
+                listener(revision_id)
+        return updated
 
     def list_revisions(self, workpaper_id: str | None = None) -> list[WorkpaperRevisionRecord]:
         return self._store.list_revisions(workpaper_id=workpaper_id)

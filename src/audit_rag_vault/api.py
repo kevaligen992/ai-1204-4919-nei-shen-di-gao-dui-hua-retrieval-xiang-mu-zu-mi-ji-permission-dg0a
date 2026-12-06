@@ -24,6 +24,11 @@ ROUTE_CATALOG: tuple[dict[str, str], ...] = (
     {"method": "GET", "path": "/api/revisions", "summary": "List persisted workpaper revisions"},
     {"method": "GET", "path": "/api/grants", "summary": "List project-team clearance grants"},
     {"method": "GET", "path": "/api/journal", "summary": "Read compliance journal entries and summary"},
+    {"method": "GET", "path": "/api/provenance/reports", "summary": "Read historical report provenance and revocation endorsements"},
+    {"method": "GET", "path": "/api/provenance/revocations", "summary": "List revocation impact adjudications and affected conclusions"},
+    {"method": "GET", "path": "/api/inquiries/{inquiry_id}", "summary": "Return the idempotent original receipt for an inquiry number"},
+    {"method": "GET", "path": "/api/reports", "summary": "Read a historical report receipt and its provenance endorsement"},
+    {"method": "GET", "path": "/api/reports/{report_id}", "summary": "Read one historical report's provenance and affected conclusions"},
     {"method": "POST", "path": "/api/index/chunk", "summary": "M1 chunk & exact offset index a raw workpaper"},
     {"method": "POST", "path": "/api/dialogue/rewrite", "summary": "M2 multi-turn follow-up beam query rewrite"},
     {"method": "POST", "path": "/api/acl/grant", "summary": "M3 register project-team clearance grant"},
@@ -107,7 +112,115 @@ class AuditVaultRouter:
                         int(HTTPStatus.OK),
                         {
                             "summary": self.engine.journal.summarize().to_dict(),
-                            "entries": [e.to_dict() for e in entries],
+                            "entries": [
+                                {
+                                    **entry.to_dict(),
+                                    "provenance": self.engine.provenance.annotate_journal_entry(entry),
+                                }
+                                for entry in entries
+                            ],
+                            "provenance_registry": self.engine.provenance.registry_snapshot(),
+                            "report_provenance_registry": self.engine.provenance.registry_snapshot(),
+                        },
+                    )
+
+                if verb == "GET" and path == "/api/provenance/reports":
+                    inquiry_id = query_params.get("inquiry_id", [None])[0]
+                    report_id = query_params.get("report_id", [None])[0] or query_params.get("entry_id", [None])[0]
+                    revision_id = query_params.get("revision_id", [None])[0]
+                    if inquiry_id and not report_id:
+                        replay = self.engine.provenance.get_inquiry_replay(inquiry_id)
+                        if replay is None:
+                            return (
+                                int(HTTPStatus.NOT_FOUND),
+                                {"error": {"code": "INQUIRY_RECEIPT_NOT_FOUND",
+                                           "message": f"No receipt for inquiry_id={inquiry_id}"}},
+                            )
+                        report_id = replay.report_id
+                    if revision_id and not report_id:
+                        impact = self.engine.provenance.get_revocation_impact_dict(revision_id)
+                        if impact is None:
+                            return (
+                                int(HTTPStatus.NOT_FOUND),
+                                {"error": {"code": "REVOCATION_IMPACT_NOT_FOUND",
+                                           "message": f"No revocation impact for revision_id={revision_id}"}},
+                            )
+                        return (int(HTTPStatus.OK), {"revocation_impact": impact})
+                    if not report_id:
+                        return (
+                            int(HTTPStatus.BAD_REQUEST),
+                            {"error": {"code": "MISSING_REQUIRED_FIELD",
+                                       "message": "Provide inquiry_id, report_id/entry_id, or revision_id"}},
+                        )
+                    provenance = self.engine.provenance.get_report_provenance(
+                        report_id, inquiry_id=inquiry_id
+                    )
+                    return (int(HTTPStatus.OK), {"report_provenance": provenance.to_dict()})
+
+                if verb == "GET" and path == "/api/provenance/revocations":
+                    revision_id = query_params.get("revision_id", [None])[0]
+                    if revision_id:
+                        impact = self.engine.provenance.get_revocation_impact_dict(revision_id)
+                        if impact is None:
+                            return (
+                                int(HTTPStatus.NOT_FOUND),
+                                {"error": {"code": "REVOCATION_IMPACT_NOT_FOUND",
+                                           "message": f"No revocation impact for revision_id={revision_id}"}},
+                            )
+                        return (int(HTTPStatus.OK), {"revocation_impact": impact})
+                    return (
+                        int(HTTPStatus.OK),
+                        {"revocation_events": self.engine.provenance.list_revocation_events()},
+                    )
+
+                if verb == "GET" and path.startswith("/api/inquiries/"):
+                    inquiry_id = urllib.parse.unquote(path.rsplit("/", 1)[-1])
+                    replay = self.engine.provenance.get_inquiry_replay(inquiry_id)
+                    if replay is None:
+                        return (
+                            int(HTTPStatus.NOT_FOUND),
+                            {"error": {"code": "INQUIRY_RECEIPT_NOT_FOUND",
+                                       "message": f"No receipt for inquiry_id={inquiry_id}"}},
+                        )
+                    return (int(HTTPStatus.OK), replay.to_dict())
+
+                if verb == "GET" and path == "/api/reports":
+                    report_id = query_params.get("report_id", [None])[0] or query_params.get("entry_id", [None])[0]
+                    inquiry_id = query_params.get("inquiry_id", [None])[0]
+                    if inquiry_id and not report_id:
+                        replay = self.engine.provenance.get_inquiry_replay(inquiry_id)
+                        if replay is None:
+                            return (
+                                int(HTTPStatus.NOT_FOUND),
+                                {"error": {"code": "INQUIRY_RECEIPT_NOT_FOUND",
+                                           "message": f"No receipt for inquiry_id={inquiry_id}"}},
+                            )
+                        return (int(HTTPStatus.OK), replay.to_dict())
+                    if not report_id:
+                        return (
+                            int(HTTPStatus.BAD_REQUEST),
+                            {"error": {"code": "MISSING_REQUIRED_FIELD",
+                                       "message": "Provide report_id/entry_id or inquiry_id"}},
+                        )
+                    return (
+                        int(HTTPStatus.OK),
+                        {
+                            "report_id": report_id,
+                            "report_provenance": self.engine.provenance.get_report_provenance(
+                                report_id, inquiry_id=inquiry_id
+                            ).to_dict(),
+                        },
+                    )
+
+                if verb == "GET" and path.startswith("/api/reports/"):
+                    report_id = urllib.parse.unquote(path.rsplit("/", 1)[-1])
+                    return (
+                        int(HTTPStatus.OK),
+                        {
+                            "report_id": report_id,
+                            "report_provenance": self.engine.provenance.get_report_provenance(
+                                report_id
+                            ).to_dict(),
                         },
                     )
 
@@ -207,16 +320,11 @@ class AuditVaultRouter:
 
                 if verb == "POST" and path == "/api/revisions/revoke":
                     rev_id = str(body["revision_id"])
-                    updated = self.engine.revisions.revoke_revision(rev_id)
-                    self.engine.rebuild_chunk_index()
-                    return (
-                        int(HTTPStatus.OK),
-                        {
-                            "revision_id": rev_id,
-                            "revoked": updated,
-                            "lineage_digest": self.engine.revisions.lineage_digest(),
-                        },
+                    result = self.engine.revoke_revision(
+                        rev_id,
+                        reason=body.get("reason") or body.get("revocation_reason"),
                     )
+                    return (int(HTTPStatus.OK), result)
 
                 if verb == "POST" and path == "/api/retrieve":
                     chunks = self.engine.rebuild_chunk_index()
@@ -249,12 +357,21 @@ class AuditVaultRouter:
                     return (int(HTTPStatus.OK), report.to_dict())
 
                 if verb == "POST" and path == "/api/query":
+                    inquiry_id = (
+                        body.get("inquiry_id")
+                        or body.get("inquiry_no")
+                        or body.get("inquiry_number")
+                        or body.get("query_id")
+                        or body.get("request_id")
+                        or body.get("idempotency_key")
+                    )
                     result = self.engine.query_turn(
                         session_id=str(body.get("session_id", "API-SES-01")),
                         auditor_id=str(body["auditor_id"]),
                         engagement_id=str(body["engagement_id"]),
                         query_ts=str(body["query_ts"]),
                         utterance=str(body["utterance"]),
+                        inquiry_id=inquiry_id,
                     )
                     return (int(HTTPStatus.OK), result)
 
@@ -286,7 +403,12 @@ class AuditVaultRouter:
             except AuditVaultError as err:
                 status = (
                     int(HTTPStatus.CONFLICT)
-                    if err.code in {"REVISION_CYCLE_DETECTED", "REVISION_WINDOW_OVERLAP"}
+                    if err.code
+                    in {
+                        "REVISION_CYCLE_DETECTED",
+                        "REVISION_WINDOW_OVERLAP",
+                        "IDEMPOTENCY_KEY_CONFLICT",
+                    }
                     else int(HTTPStatus.BAD_REQUEST)
                 )
                 return (status, {"error": err.to_dict()})

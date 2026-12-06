@@ -46,6 +46,7 @@ class ComplianceJournalEntry:
     cited_revision_ids: tuple[str, ...]
     leakage_check: LeakageInvariantCheck
     report_payload: dict[str, Any]
+    provenance: dict[str, Any] | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -67,6 +68,7 @@ class ComplianceJournalEntry:
             "cited_revision_ids": list(self.cited_revision_ids),
             "leakage_check": self.leakage_check.to_dict(),
             "report_payload": self.report_payload,
+            "provenance": self.provenance,
         }
 
 

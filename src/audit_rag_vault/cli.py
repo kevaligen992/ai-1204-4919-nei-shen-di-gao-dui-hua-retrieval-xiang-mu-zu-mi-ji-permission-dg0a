@@ -14,7 +14,13 @@ from audit_rag_vault.citation_span_verifier.contracts import VerificationConfig
 from audit_rag_vault.citation_span_verifier.service import CitationSpanVerifierService
 from audit_rag_vault.clearance_acl_gate.contracts import ClearanceCandidate, ClearanceGrant
 from audit_rag_vault.clearance_acl_gate.service import ClearanceAclGateService
-from audit_rag_vault.core import AuditVaultError, VaultPolicy, VaultWalDB, load_vault_policy
+from audit_rag_vault.core import (
+    AuditVaultError,
+    VaultPolicy,
+    VaultWalDB,
+    compute_stable_digest,
+    load_vault_policy,
+)
 from audit_rag_vault.dual_evidence_retriever.contracts import RetrievalConfig
 from audit_rag_vault.dual_evidence_retriever.service import DualEvidenceRetrieverService
 from audit_rag_vault.followup_intent_tracker.contracts import (
@@ -25,6 +31,7 @@ from audit_rag_vault.followup_intent_tracker.contracts import (
 from audit_rag_vault.followup_intent_tracker.service import FollowupIntentTrackerService
 from audit_rag_vault.revision_expiry_chain.contracts import WorkpaperRevisionRecord
 from audit_rag_vault.revision_expiry_chain.service import RevisionExpiryChainService
+from audit_rag_vault.report_provenance import HistoricalReportProvenanceService
 from audit_rag_vault.workpaper_chunk_indexer.contracts import (
     ChunkingConfig,
     IndexedChunk,
@@ -101,7 +108,20 @@ class AuditRagVaultEngine:
             ),
             indexer_service=self.indexer,
         )
-        self.journal = AuditRagJournalService(self.db)
+        self.provenance = HistoricalReportProvenanceService(self.db)
+        self.revisions.add_revocation_listener(
+            lambda revoked_revision_id: self.provenance.adjudicate_revocation(revoked_revision_id)
+        )
+        self.journal = AuditRagJournalService(
+            self.db,
+            annotation_provider=self.provenance.annotate_journal_entry,
+            export_extra_provider=lambda payload: payload.update(
+                {
+                    "provenance_registry": self.provenance.registry_snapshot(),
+                    "report_provenance_registry": self.provenance.registry_snapshot(),
+                }
+            ),
+        )
         self._sessions: dict[str, TrackerState] = {}
         self._indexed_chunks: list[IndexedChunk] = []
         self._indexed_lineage_digest: str = ""
@@ -155,8 +175,43 @@ class AuditRagVaultEngine:
         *,
         lexical_scale_multiplier: float = 1.0,
         semantic_scale_multiplier: float = 1.0,
+        inquiry_id: str | None = None,
+        idempotency_key: str | None = None,
+        request_id: str | None = None,
+        inquiry_number: str | None = None,
     ) -> dict[str, Any]:
-        """Execute full 7-module conversational RAG turn with zero-leakage journal recording."""
+        """Execute full 7-module conversational RAG turn with zero-leakage journal recording.
+
+        A non-empty inquiry number is an idempotency key.  A timeout retry with the
+        same key and request fingerprint returns the original receipt and never runs
+        another rewrite/retrieval/verification or appends a second journal entry.
+        """
+        inquiry_key = (
+            inquiry_id
+            or idempotency_key
+            or request_id
+            or inquiry_number
+            or None
+        )
+        if inquiry_key is not None:
+            inquiry_key = str(inquiry_key).strip() or None
+        request_digest = None
+        if inquiry_key:
+            request_digest = compute_stable_digest(
+                {
+                    "session_id": session_id,
+                    "auditor_id": auditor_id,
+                    "engagement_id": engagement_id,
+                    "query_ts": query_ts,
+                    "utterance": utterance,
+                    "lexical_scale_multiplier": lexical_scale_multiplier,
+                    "semantic_scale_multiplier": semantic_scale_multiplier,
+                }
+            )
+            replay = self.provenance.get_inquiry_replay(inquiry_key, request_digest)
+            if replay is not None:
+                return replay.response
+
         chunks = self.rebuild_chunk_index()
         state = self._sessions.get(session_id) or self.tracker.initial_state(session_id)
         turn = DialogueTurn(
@@ -189,8 +244,11 @@ class AuditRagVaultEngine:
             verification=verification,
             enforce_zero_leakage=True,
         )
-        return {
+        result: dict[str, Any] = {
             "entry_id": entry.entry_id,
+            "report_id": entry.entry_id,
+            "inquiry_id": inquiry_key,
+            "idempotent_replay": False,
             "session_id": session_id,
             "auditor_id": auditor_id,
             "engagement_id": engagement_id,
@@ -201,6 +259,8 @@ class AuditRagVaultEngine:
             "cache_hit": retrieval.cache_hit,
             "blocked_unauthorized_count": retrieval.blocked_unauthorized_count,
             "pruned_inactive_revision_count": retrieval.pruned_inactive_revision_count,
+            "expired_rejected_count": retrieval.expired_rejected_count,
+            "expired_revision_ids": list(retrieval.expired_revision_ids),
             "abstained": verification.abstained,
             "abstention_code": verification.abstention_code,
             "abstention_message": verification.abstention_message,
@@ -209,6 +269,54 @@ class AuditRagVaultEngine:
             "sentences": [s.to_dict() for s in verification.sentences],
             "leakage_check": entry.leakage_check.to_dict(),
         }
+        provenance = self.provenance.record_journal_entry(
+            entry,
+            inquiry_id=inquiry_key,
+            original_response=result if inquiry_key else None,
+            request_digest=request_digest,
+        )
+        provenance_dict = provenance.to_dict()
+        result["report_provenance"] = provenance_dict
+        result["affected_historical_conclusions"] = provenance_dict[
+            "affected_historical_conclusions"
+        ]
+        return result
+
+    def revoke_revision(self, revision_id: str, *, reason: str | None = None) -> dict[str, Any]:
+        """Revoke a workpaper and immediately adjudicate/link directly affected reports."""
+        old_digest = self.revisions.lineage_digest()
+        # The revision service's revocation observer performs the synchronous provenance
+        # adjudication, so direct service calls and the engine/API/CLI entrypoints share
+        # the same real-time propagation path.
+        updated = self.revisions.revoke_revision(revision_id)
+        if reason is not None and updated:
+            # Reasons are supplied by the orchestration entrypoint; reconcile the durable
+            # event metadata without changing the first revocation timestamp/scope.
+            self.provenance.adjudicate_revocation(revision_id, reason=reason)
+        impact_dict = (
+            self.provenance.get_revocation_impact_dict(revision_id) if updated else None
+        )
+        self.rebuild_chunk_index()
+        return {
+            "action": "revoke",
+            "revision_id": revision_id,
+            "revoked": updated,
+            "updated": updated,
+            "old_lineage_digest": old_digest,
+            "new_lineage_digest": self.revisions.lineage_digest(),
+            "lineage_digest": self.revisions.lineage_digest(),
+            "adjudication": impact_dict["adjudication"] if impact_dict else None,
+            "ruling": impact_dict["ruling"] if impact_dict else None,
+            "impact": impact_dict,
+            "affected_reports": impact_dict["affected_reports"] if impact_dict else [],
+            "affected_historical_conclusions": (
+                impact_dict["affected_historical_conclusions"] if impact_dict else []
+            ),
+        }
+
+    # Semantic alias for callers that name the orchestration operation differently.
+    def revoke_workpaper(self, revision_id: str, *, reason: str | None = None) -> dict[str, Any]:
+        return self.revoke_revision(revision_id, reason=reason)
 
     def run_demo(self) -> dict[str, Any]:
         """Run end-to-end normal multi-turn dialogues, cache verification, and revision rollover."""
@@ -426,6 +534,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p_query.add_argument("--engagement", default="ENG-2026-FIN-01")
     p_query.add_argument("--ts", default="2026-08-15T10:30:00Z")
     p_query.add_argument("--session", default="CLI-SESSION-01")
+    p_query.add_argument("--inquiry-id", "--inquiry-no", dest="inquiry_id", default=None,
+                         help="Idempotent inquiry number; retries return the original receipt")
     p_query.add_argument("--question", required=True)
     p_query.add_argument("--seed", action="store_true", default=True)
 
@@ -444,6 +554,15 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p_journal = sub.add_parser("journal", help="Inspect or atomically export the compliance journal")
     p_journal.add_argument("--export", default=None, help="Optional target path for atomic JSON export")
     p_journal.add_argument("--run-demo-first", action="store_true", default=False)
+
+    p_provenance = sub.add_parser(
+        "provenance",
+        aliases=["report-provenance"],
+        help="Inspect historical report provenance, inquiry receipts, and revocation impacts",
+    )
+    p_provenance.add_argument("--revision-id", default=None, help="Read one revocation impact notice")
+    p_provenance.add_argument("--inquiry-id", default=None, help="Read one idempotent inquiry receipt")
+    p_provenance.add_argument("--report-id", default=None, help="Read provenance for one journal/report entry")
     return parser
 
 
@@ -465,20 +584,14 @@ def main(argv: list[str] | None = None) -> int:
                 engagement_id=args.engagement,
                 query_ts=args.ts,
                 utterance=args.question,
+                inquiry_id=args.inquiry_id,
             )
         elif args.command == "revise":
             if not engine.revisions.list_revisions():
                 engine.load_sample_vault()
             old_digest = engine.revisions.lineage_digest()
             if args.action == "revoke":
-                ok = engine.revisions.revoke_revision(args.revision_id)
-                result = {
-                    "action": "revoke",
-                    "revision_id": args.revision_id,
-                    "updated": ok,
-                    "old_lineage_digest": old_digest,
-                    "new_lineage_digest": engine.revisions.lineage_digest(),
-                }
+                result = engine.revoke_revision(args.revision_id)
             else:
                 rec = WorkpaperRevisionRecord(
                     revision_id=args.revision_id,
@@ -511,6 +624,34 @@ def main(argv: list[str] | None = None) -> int:
                     "summary": engine.journal.summarize().to_dict(),
                     "entries": [e.to_dict() for e in engine.journal.list_entries(limit=50)],
                 }
+        elif args.command in {"provenance", "report-provenance"}:
+            if args.inquiry_id:
+                replay = engine.provenance.get_inquiry_replay(args.inquiry_id)
+                if replay is None:
+                    raise AuditVaultError(
+                        "INQUIRY_RECEIPT_NOT_FOUND",
+                        f"No inquiry receipt found for {args.inquiry_id}",
+                        {"inquiry_id": args.inquiry_id},
+                    )
+                result = {"action": "provenance", "inquiry_replay": replay.to_dict()}
+            elif args.report_id:
+                result = {
+                    "action": "provenance",
+                    "report_provenance": engine.provenance.get_report_provenance(
+                        args.report_id
+                    ).to_dict(),
+                }
+            elif args.revision_id:
+                impact = engine.provenance.get_revocation_impact_dict(args.revision_id)
+                if impact is None:
+                    raise AuditVaultError(
+                        "REVOCATION_IMPACT_NOT_FOUND",
+                        f"No revocation impact found for {args.revision_id}",
+                        {"revision_id": args.revision_id},
+                    )
+                result = {"action": "provenance", "revocation_impact": impact}
+            else:
+                result = {"action": "provenance", "registry": engine.provenance.registry_snapshot()}
         else:
             parser.error(f"Unknown command: {args.command}")
             return 2
